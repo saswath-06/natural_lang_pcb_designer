@@ -134,6 +134,23 @@ _GUTTER = 7.62
 _STUB_OUT = 5.08
 _LABEL_PAD = 2.54
 
+# KiCad standard paper sizes in landscape — (name, width_mm, height_mm).
+# Listed smallest-to-largest; we pick the smallest paper whose vertical
+# extent fits the design, so a 7-part demo lands on A4 and a 40-part
+# board lands on A1 instead of overflowing the bottom margin.
+_PAPER_SIZES: list[tuple[str, float, float]] = [
+    ("A4", 297.0, 210.0),
+    ("A3", 420.0, 297.0),
+    ("A2", 594.0, 420.0),
+    ("A1", 841.0, 594.0),
+    ("A0", 1189.0, 841.0),
+]
+# Bottom-of-page clearance below the last component in a column.
+_PAGE_BOT_MARGIN = 15.0
+# Horizontal shift when an IO sub-column wraps because even A0 wasn't
+# tall enough to hold every part end-to-end.
+_SUBCOL_BUMP_X = 50.8
+
 
 def _vertical_footprint(shape: SymbolShape) -> tuple[float, float]:
     """Return (top_extent, bot_extent) — distance above/below the symbol
@@ -189,21 +206,69 @@ def _columnize(design: CircuitDesign) -> dict[str, list[str]]:
     return cols
 
 
-def _place_components(design: CircuitDesign, shapes: dict[str, SymbolShape]) -> dict[str, tuple[float, float]]:
-    """Assign every component an (x, y) center; columns stack top-down with
-    a footprint that includes wire stubs and net labels above/below."""
+def _column_demand(refs: list[str], shapes: dict[str, SymbolShape]) -> float:
+    """Total vertical extent the column would consume without wrapping."""
+    if not refs:
+        return _TOP_Y
+    y = _TOP_Y
+    for ref in refs:
+        top_ext, bot_ext = _vertical_footprint(shapes[ref])
+        y += top_ext + bot_ext + _GUTTER
+    # The last gutter is wasted whitespace — don't count it against the
+    # paper height when picking a size.
+    return y - _GUTTER
+
+
+def _pick_paper(needed_height: float) -> tuple[str, float, float]:
+    """Smallest standard paper whose height fits ``needed_height`` plus margin.
+
+    Falls through to A0 when even that's not enough — the caller wraps
+    overflowing columns into sub-columns at that point.
+    """
+    needed = needed_height + _PAGE_BOT_MARGIN
+    for name, w, h in _PAPER_SIZES:
+        if h >= needed:
+            return name, w, h
+    return _PAPER_SIZES[-1]
+
+
+def _place_components(
+    design: CircuitDesign, shapes: dict[str, SymbolShape],
+) -> tuple[dict[str, tuple[float, float]], str]:
+    """Assign every component an (x, y) center and pick a paper size.
+
+    Returns ``(positions, paper_name)``. Paper is chosen as the smallest
+    standard size that holds the tallest single column; if even A0 is
+    not enough, columns wrap to a new sub-column at ``_SUBCOL_BUMP_X``
+    to the right so the design still fits on the page.
+    """
     columns = _columnize(design)
+
+    # 1) Pick paper based on the tallest single-column demand.
+    demands = {col: _column_demand(refs, shapes) for col, refs in columns.items()}
+    paper_name, _paper_w, paper_h = _pick_paper(max(demands.values()) if demands else _TOP_Y)
+    max_y = paper_h - _PAGE_BOT_MARGIN
+
+    # 2) Place components top-down in each column. If a column would run
+    #    past the page bottom (only happens on huge designs), wrap to a
+    #    new sub-column to the right.
     positions: dict[str, tuple[float, float]] = {}
     for col_name in _COLUMN_ORDER:
-        x = _COLUMN_X[col_name]
+        base_x = _COLUMN_X[col_name]
+        x = base_x
         y = _TOP_Y
         for ref in columns[col_name]:
             shape = shapes[ref]
             top_ext, bot_ext = _vertical_footprint(shape)
             cy = y + top_ext
+            if cy + bot_ext > max_y and y > _TOP_Y:
+                # Wrap: start a new sub-column to the right.
+                x += _SUBCOL_BUMP_X
+                y = _TOP_Y
+                cy = y + top_ext
             positions[ref] = _snap_pt(x, cy)
             y = cy + bot_ext + _GUTTER
-    return positions
+    return positions, paper_name
 
 
 # ──────────────────────── wire / label emission ────────────────────────────
@@ -259,31 +324,33 @@ def write_kicad_schematic(
     root_uuid = str(uuid.uuid4())
     proj = _safe_symbol_name(project_name or design.project_name or "Boardsmith")
 
+    # Build lib_symbols upfront (we need the shapes before we can pick a
+    # paper size, since paper depends on layout extent).
+    type_shapes: dict[str, SymbolShape] = {}
+    lib_symbol_blocks: list[str] = []
+    for component_type in used_types:
+        lib = get_component(component_type)
+        body, shape = _emit_lib_symbol(lib)
+        type_shapes[component_type] = shape
+        lib_symbol_blocks.append("\t\t" + body.replace("\n", "\n\t\t"))
+
+    # Map each ref → its shape, then place components and pick paper.
+    ref_shape: dict[str, SymbolShape] = {
+        c.ref: type_shapes[c.type] for c in design.components
+    }
+    positions, paper_name = _place_components(design, ref_shape)
+
     text: list[str] = [
         "(kicad_sch",
         "\t(version 20260306)",
         '\t(generator "Boardsmith")',
         '\t(generator_version "10.0")',
         f'\t(uuid "{root_uuid}")',
-        '\t(paper "A4")',
+        f'\t(paper "{paper_name}")',
         "\t(lib_symbols",
     ]
-
-    # Build lib_symbols and remember each type's shape (so placements can
-    # find pin geometry without rebuilding the symbol).
-    type_shapes: dict[str, SymbolShape] = {}
-    for component_type in used_types:
-        lib = get_component(component_type)
-        body, shape = _emit_lib_symbol(lib)
-        type_shapes[component_type] = shape
-        text.append("\t\t" + body.replace("\n", "\n\t\t"))
+    text.extend(lib_symbol_blocks)
     text.append("\t)")
-
-    # Map each ref → its shape, then place components in three columns.
-    ref_shape: dict[str, SymbolShape] = {
-        c.ref: type_shapes[c.type] for c in design.components
-    }
-    positions = _place_components(design, ref_shape)
 
     net_kind: dict[str, str] = {net.name: net.kind for net in design.nets}
     net_for_pin: dict[tuple[str, str], str] = {}
