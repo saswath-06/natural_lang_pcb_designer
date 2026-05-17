@@ -4,7 +4,7 @@
 
 Describe a circuit in natural language — or **drop a hand-drawn sketch / breadboard photo** — and Boardsmith parses it with Gemini, lays out the board, routes copper, renders a 3D view, generates starter Arduino firmware, prices an all-in JLCPCB build, and gives you back a single zip that JLCPCB can manufacture.
 
-Live demo: <https://boardsmith.up.railway.app>
+(live demo is no longer active to avoid unnecessary payments)
 
 ```
 Plain English  ─┐
