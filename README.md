@@ -1,4 +1,4 @@
-# Boardsmith
+# natural language pcb designer
 
 > Plain English in. Manufacturable PCB out.
 
