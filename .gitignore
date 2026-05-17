@@ -62,3 +62,9 @@ SchematIQ-main/
 boardsmith_ui/
 frontend-old/
 frontend_false/
+
+# ── Large media files ────────────────────────────────────────────────────
+*.mp4
+*.mov
+*.avi
+*.mkv
